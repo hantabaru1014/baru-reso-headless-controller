@@ -39,13 +39,20 @@ type HeadlessHostRepository struct {
 	q         *db.Queries
 	connector hostconnector.HostConnector
 	grpcCfg   *config.GRPCConfig
+
+	// restarting は Restart 実行中のホスト ID の集合. 同じホストへの Restart を
+	// 呼び出し経路 (async job / upgrade orchestrator / 停止ホストの自動起動) に関係なく
+	// 1 本に絞るために使う.
+	restartingMu sync.Mutex
+	restarting   map[string]struct{}
 }
 
 func NewHeadlessHostRepository(q *db.Queries, connector hostconnector.HostConnector, grpcCfg *config.GRPCConfig) *HeadlessHostRepository {
 	return &HeadlessHostRepository{
-		q:         q,
-		connector: connector,
-		grpcCfg:   grpcCfg,
+		q:          q,
+		connector:  connector,
+		grpcCfg:    grpcCfg,
+		restarting: make(map[string]struct{}),
 	}
 }
 
@@ -315,7 +322,14 @@ func (h *HeadlessHostRepository) Rename(ctx context.Context, id string, newName 
 }
 
 // Restart implements port.HeadlessHostRepository.
+// 同じホストの Restart が実行中なら待たずに domain.ErrHostRestartInProgress を返す.
 func (h *HeadlessHostRepository) Restart(ctx context.Context, id string, newStartupConfig port.HeadlessHostStartParams, timeoutSeconds int) error {
+	unlock, ok := h.tryLockRestart(id)
+	if !ok {
+		return errors.WrapPrefix(domain.ErrHostRestartInProgress, "headless host "+id, 0)
+	}
+	defer unlock()
+
 	dbHost, err := h.q.GetHost(ctx, id)
 	if err != nil {
 		return errors.WrapPrefix(convertDBErr(err), "headless host", 0)
@@ -700,6 +714,30 @@ func parseContainerLogRow(row db.ContainerLog) (*port.LogLine, error) {
 		IsError:   data.Stream == "stderr",
 		Body:      strings.TrimSuffix(data.Log, "\n"),
 	}, nil
+}
+
+// tryLockRestart はホスト単位の Restart ロックを取る. 既に他の Restart が保持していれば
+// false を返す. 停止〜新コンテナ起動〜connect_string 書き込みは非アトミックなので、
+// 並行実行させるとコンテナが 2 つ作られて片方が孤児になる.
+//
+// hosts.status による CAS は docker event watcher が再起動途中にも status を書き換えるため
+// 使わない. コントローラは単一プロセスで動く前提で、プロセス内のロックで足りる.
+func (h *HeadlessHostRepository) tryLockRestart(id string) (func(), bool) {
+	h.restartingMu.Lock()
+	defer h.restartingMu.Unlock()
+
+	if _, busy := h.restarting[id]; busy {
+		return nil, false
+	}
+
+	h.restarting[id] = struct{}{}
+
+	return func() {
+		h.restartingMu.Lock()
+		defer h.restartingMu.Unlock()
+
+		delete(h.restarting, id)
+	}, true
 }
 
 func (h *HeadlessHostRepository) getConnector(connector_type string) (hostconnector.HostConnector, error) {
