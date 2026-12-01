@@ -3,12 +3,14 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hantabaru1014/baru-reso-headless-controller/config"
+	"github.com/hantabaru1014/baru-reso-headless-controller/domain"
 	"github.com/hantabaru1014/baru-reso-headless-controller/domain/entity"
 	headlessv1 "github.com/hantabaru1014/baru-reso-headless-controller/pbgen/headless/v1"
 	"github.com/hantabaru1014/baru-reso-headless-controller/usecase"
@@ -866,6 +868,49 @@ func TestOrchestrator_AbortsRestartAfterRepeatedFailures(t *testing.T) {
 
 	assert.False(t, env.orch.IsHostDraining("h1"), "host should have been dropped after exhausting attempts")
 	assert.Equal(t, 0, env.hostRepo.restartCount("h1"), "all restarts failed; count must remain 0")
+}
+
+// A restart that collides with another caller's in-flight Restart is not
+// the host's fault: it must not count towards maxRestartAttempts, and the
+// host must stay draining so a later reconcile restarts it.
+func TestOrchestrator_RestartConflictIsNotCountedAsFailure(t *testing.T) {
+	t.Parallel()
+
+	env := newOrchestratorTestEnv(t)
+	env.addRunningHost("h1", "v1.0.0", entity.HostAutoUpdatePolicy_USERS_EMPTY)
+	env.client.setListedSessions() // no sessions → reconcile goes straight to restart
+
+	conflicts := env.orch.maxRestartAttempts + 1
+
+	env.hostRepo.mu.Lock()
+
+	for range conflicts {
+		env.hostRepo.restartErrs["h1"] = append(env.hostRepo.restartErrs["h1"],
+			fmt.Errorf("headless host h1: %w", domain.ErrHostRestartInProgress))
+	}
+
+	env.hostRepo.mu.Unlock()
+
+	// OnNewImage enrols + hits the first conflict.
+	env.notifyLatest(t, newImage("v2.0.0", "v2.0.0", false))
+
+	for range conflicts - 1 {
+		env.orch.reconcileAllDraining(t.Context())
+	}
+
+	require.True(t, env.orch.IsHostDraining("h1"), "conflicts must not exhaust the restart attempts")
+	assert.Equal(t, 0, env.hostRepo.restartCount("h1"))
+
+	env.orch.mu.Lock()
+	attempts := env.orch.drainTargets["h1"].attempts
+	env.orch.mu.Unlock()
+	assert.Equal(t, 0, attempts, "conflicts must not be recorded as restart failures")
+
+	// The other restart has finished; the next reconcile performs the upgrade.
+	env.orch.reconcileAllDraining(t.Context())
+
+	assert.Equal(t, 1, env.hostRepo.restartCount("h1"))
+	assert.False(t, env.orch.IsHostDraining("h1"))
 }
 
 // --- SessionStopper integration -----------------------------------------

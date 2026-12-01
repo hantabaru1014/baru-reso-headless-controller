@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-errors/errors"
+	"github.com/hantabaru1014/baru-reso-headless-controller/domain"
 	"github.com/hantabaru1014/baru-reso-headless-controller/domain/entity"
 	hdlctrlv1 "github.com/hantabaru1014/baru-reso-headless-controller/pbgen/hdlctrl/v1"
 	headlessv1 "github.com/hantabaru1014/baru-reso-headless-controller/pbgen/headless/v1"
@@ -184,6 +185,29 @@ func TestDispatcher_RestartHost_DoesNotChainOnOtherErrors(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, host.restartCalled)
+	assert.Empty(t, repo.created)
+}
+
+// 別経路の再起動と重なったときは、再起動中で失敗したと分かるメッセージで job を失敗させる.
+func TestDispatcher_RestartHost_FailsWithClearMessageWhenAlreadyRestarting(t *testing.T) {
+	t.Parallel()
+
+	repo := &stubAsyncJobRepo{}
+	host := &stubHostOperator{restartErr: errors.WrapPrefix(domain.ErrHostRestartInProgress, "headless host h-1", 0)}
+
+	payload, err := protojson.Marshal(&hdlctrlv1.RestartHeadlessHostRequest{HostId: "h-1", WithUpdate: true})
+	require.NoError(t, err)
+
+	createdBy := "U-caller"
+
+	_, _, err = newDispatcherUnderTest(repo, host, nil).Dispatch(t.Context(), &entity.AsyncJob{
+		ID:        "job-restart",
+		JobType:   entity.AsyncJobType_RESTART_HOST,
+		Payload:   payload,
+		CreatedBy: &createdBy,
+	})
+	require.ErrorIs(t, err, domain.ErrHostRestartInProgress)
+	assert.Contains(t, err.Error(), "ホスト h-1 は再起動中のため再起動できませんでした")
 	assert.Empty(t, repo.created)
 }
 

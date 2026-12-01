@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/go-errors/errors"
+	"github.com/hantabaru1014/baru-reso-headless-controller/domain"
 	"github.com/hantabaru1014/baru-reso-headless-controller/domain/entity"
 	hdlctrlv1 "github.com/hantabaru1014/baru-reso-headless-controller/pbgen/hdlctrl/v1"
 	headlessv1 "github.com/hantabaru1014/baru-reso-headless-controller/pbgen/headless/v1"
@@ -258,6 +259,12 @@ func (d *Dispatcher) restartHost(ctx context.Context, job *entity.AsyncJob) (Job
 				Branch:     string(nbe.Branch),
 				FollowUp:   &hdlctrlv1.BuildResoniteImageRequest_ThenRestartHost{ThenRestartHost: req},
 			}, JobResult{HostID: req.GetHostId()})
+		}
+
+		// 自動アップデートなど別経路の再起動と重なった. 再起動自体はそちらで行われるので、
+		// 理由が分かるメッセージでこの job だけ失敗させる.
+		if errors.Is(err, domain.ErrHostRestartInProgress) {
+			return JobResult{}, "", errors.WrapPrefix(err, fmt.Sprintf("ホスト %s は再起動中のため再起動できませんでした", req.GetHostId()), 0)
 		}
 
 		return JobResult{}, "", err

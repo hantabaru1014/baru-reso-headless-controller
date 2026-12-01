@@ -7,6 +7,11 @@ var (
 	ErrUnauthenticated  = errors.New("unauthenticated")
 	ErrPermissionDenied = errors.New("permission denied")
 	ErrAlreadyExists    = errors.New("already exists")
+
+	// ErrHostRestartInProgress は同じホストの Restart が実行中のため、別の Restart 要求を
+	// 待たせずに拒否したことを表す. 並行に Restart するとコンテナが二重に作られ、
+	// 片方が追跡されないまま孤児化するので受け付けない.
+	ErrHostRestartInProgress = errors.New("host restart already in progress")
 )
 
 // DetailedError は「一行のエラーメッセージとは別に、長い詳細 (ビルドログ等) を

@@ -484,6 +484,15 @@ func (o *HostUpgradeOrchestrator) reconcileHost(ctx context.Context, hostID stri
 
 	usedTag, err := o.restartHost(ctx, hostID, state)
 	if err != nil {
+		// 別経路 (async job の再起動など) の Restart と重なっただけなので失敗回数には
+		// 数えない. host は drainTargets に残るので、次の reconcile で再評価される.
+		if errors.Is(err, domain.ErrHostRestartInProgress) {
+			slog.Info("upgrade-orchestrator: host is being restarted by another caller; will re-evaluate on next reconcile",
+				"hostID", hostID)
+
+			return
+		}
+
 		o.recordRestartFailure(hostID, err)
 
 		return
